@@ -62,6 +62,7 @@ waves|launch_cf|waves_cmdfile|200|1|128
 nodes|launch_cf|waves_cmdfile|150|4|32
 sync waves|sync_waves_test|waves_cmdfile|150|4|32|sync
 waves option|waves_option_test|waves_cmdfile|96|4|32
+gpus|gpus_test|gpu_cmdfile|12|16|4
 EOF
             ;;
         "casper")

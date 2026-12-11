@@ -22,6 +22,7 @@
 #   steps at once   : 16 per node, in 1 wave(s)
 #   threads / step  : 8
 #   cpus / node     : 128
+#   gpus / node     : none
 #   array indices   : 0-74 (75 array steps)
 #
 # This script is self-contained.  It can be inspected, edited, and resubmitted
@@ -42,9 +43,11 @@ max_start_delay="${max_start_delay:-5}"
 # it has finished (--sync-waves); "no" to start each step as soon as a slot
 # is free.
 sync_waves="${sync_waves:-no}"
-# the steps each array element runs.  The job array was sized for it, so it
+# the steps each array element runs, and the GPUs each node has, one for each
+# step it runs at once (0 for none).  The job array was sized for them, so they
 # cannot be overridden.
 steps_per_node=16
+gpus_per_node=0
 #----------------------------------------------------------------------------
 
 #------------------------------------------------------------------
@@ -124,9 +127,30 @@ case "${sync_waves}" in
     *) echo "ERROR: sync_waves must be \"yes\" or \"no\", not \"${sync_waves}\""; exit 1 ;;
 esac
 
+# gpus_per_node, from launch_cf: the GPUs this node has, one for each step it
+# runs at once, or 0 for none.  Each step sees only its own GPU, through
+# CUDA_VISIBLE_DEVICES: one of those PBS gave the job, if it set
+# CUDA_VISIBLE_DEVICES, or else of those nvidia-smi lists.
+gpus_per_node="${gpus_per_node:-0}"
+gpu_ids=()
+if [ ${gpus_per_node} -gt 0 ]; then
+    if [ -n "${CUDA_VISIBLE_DEVICES}" ]; then
+        IFS=',' read -r -a gpu_ids <<< "${CUDA_VISIBLE_DEVICES}"
+        gpus_from="CUDA_VISIBLE_DEVICES"
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+        gpu_ids=( $(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null) )
+        gpus_from="nvidia-smi"
+    fi
+    if [ ${#gpu_ids[@]} -lt ${steps_at_once} ]; then
+        echo "ERROR: this node runs ${steps_at_once} GPU steps at once, one per GPU, but has only ${#gpu_ids[@]} GPUs${gpus_from:+ (from ${gpus_from})}"
+        exit 1
+    fi
+fi
+
 echo "(#steps/node) x (#threads/step) = ${steps_per_node} x ${OMP_NUM_THREADS}"
 echo "(#steps at once) = ${steps_at_once}, in ${waves_per_node} wave(s)"
 [ "${sync_waves}" = "yes" ] && echo "waves: synchronized, each starts once every step of the one before it has finished"
+[ ${gpus_per_node} -gt 0 ] && echo "GPUs: one per step, of ${gpu_ids[*]:0:${steps_at_once}} (from ${gpus_from})"
 
 if [ -z "${n_total_steps}" ]; then
     echo "Failed to get \${n_total_steps} from environment!"
@@ -184,7 +208,10 @@ my_waves=$(( (${my_steps} + ${steps_at_once} - 1) / ${steps_at_once} ))
 # loop over each 'step' for which we are responsible.
 # launch our ${command_file} lines, in the background, up to ${steps_at_once}
 # at a time: once that many are running, start the next as soon as one finishes,
-# or, with sync_waves, once all of them have finished.
+# or, with sync_waves, once all of them have finished.  Each running step holds
+# one of ${steps_at_once} slots, and with GPUs, the slot's GPU; slot_pid holds
+# the process running in each slot.
+slot_pid=()
 for step in $(seq ${start_idx} ${stop_idx}); do
 
     # the last PBS_ARRAY_INDEX could go past n_total_steps if the number of ${command_file}
@@ -198,12 +225,15 @@ for step in $(seq ${start_idx} ${stop_idx}); do
             printf "%s starting  wave %d of %d\n"  "[$(date +%Y-%m-%d" "%T" "%Z)]" \
                 $(( (${step} - ${start_idx}) / ${steps_at_once} + 1 )) ${my_waves}
         fi
+        slot=$(( (${step} - ${start_idx}) % ${steps_at_once} ))
     else
-        # wait for a free slot
-        running=( $(jobs -rp) )
-        while [ ${#running[@]} -ge ${steps_at_once} ]; do
+        # wait for a free slot: one never used, or whose step is no longer running
+        while true; do
+            running=" $(jobs -rp | tr '\n' ' ') "
+            for (( slot = 0; slot < ${steps_at_once}; slot++ )); do
+                [[ -z "${slot_pid[${slot}]}" || "${running}" != *" ${slot_pid[${slot}]} "* ]] && break 2
+            done
             ${wait_for_a_step}
-            running=( $(jobs -rp) )
         done
     fi
 
@@ -214,6 +244,11 @@ for step in $(seq ${start_idx} ${stop_idx}); do
     sleep $(( ${RANDOM} % $(( ${max_start_delay}+1 )) ))
 
     printf "%s launching step %05d: %s\n"  "[$(date +%Y-%m-%d" "%T" "%Z)]" $((${step}+1)) "${step_cmd}"
+    unset step_gpu
+    if [ ${gpus_per_node} -gt 0 ]; then
+        step_gpu="${gpu_ids[${slot}]}"
+        printf "%s step %05d runs on GPU %s\n"  "[$(date +%Y-%m-%d" "%T" "%Z)]" $((${step}+1)) "${step_gpu}"
+    fi
 
     # the step's log is named for its step number, or, for a step of a launch_cf --rerun command
     # file, which begins "step=N; ", for its step number in the original job.
@@ -229,10 +264,12 @@ for step in $(seq ${start_idx} ${stop_idx}); do
     # the logs directory, and report when it finishes.  (The step runs in a subshell of its own, so
     # that it is reported even if it ends with "exit".)
     (
+        [ -n "${step_gpu}" ] && export CUDA_VISIBLE_DEVICES="${step_gpu}"
         ( eval "$step_cmd" ) > ./${logs_dir}/${step_log} 2>&1
         step_status=$?
         printf "%s finished  step %05d: exit status %d%s\n"  "[$(date +%Y-%m-%d" "%T" "%Z)]" $((${step}+1)) ${step_status} "${step_log_note}"
     ) &
+    slot_pid[${slot}]=$!
 done
 
 # wait for all the background processes to complete.

@@ -109,6 +109,7 @@ launch_cf -A PROJECT -l walltime=1:00:00 ./my_cmdfile
 launch_cf -A PROJECT -l walltime=1:00:00 --nthreads 4 --steps-per-node 32 ./omp_cmdfile
 launch_cf -A PROJECT -l walltime=4:00:00 --nodes 4 ./my_cmdfile    # spread the steps over 4 nodes
 launch_cf -A PROJECT -l walltime=3:00:00 --waves 3 ./my_cmdfile    # 3 waves per node: 3 x 128 steps on Derecho
+launch_cf -A PROJECT -l walltime=3:00:00 --ngpus 4 --waves 3 ./gpu_cmdfile    # Derecho GPU nodes, one step per GPU: 3 x 4 steps per node
 launch_cf -A PROJECT -l walltime=1:00:00 --dryrun ./my_cmdfile   # write the job script, don't submit it
 launch_cf -A PROJECT -l walltime=1:00:00 --rerun 1234567          # resubmit the steps of job 1234567 that didn't succeed
 ```
@@ -126,13 +127,15 @@ launch_cf -A PROJECT -l walltime=1:00:00 --rerun 1234567          # resubmit the
 | Option | Meaning | Derecho default | Casper default |
 |---|---|---|---|
 | `-q`, `--queue QUEUE` | queue; `casper@casper-pbs` or `main@desched1` submits to the other system, using its defaults | `main` | `casper` |
-| `--ppn`, `--processors-per-node N` | CPUs per node (Casper: at most 36) | 128 | 1 |
+| `--ppn`, `--processors-per-node N` | CPUs per node (Casper: at most 36; Derecho GPU nodes: at most 64) | 128; with `--ngpus`, 16 per GPU | 1 |
 | `--steps-per-node N` | steps each node runs; any beyond CPUs ÷ threads run in waves | CPUs ÷ threads | CPUs ÷ threads |
 | `--nodes N` | spread the steps evenly over N nodes, instead of giving `--steps-per-node` | | |
 | `--waves N` | give each node N waves of steps, N × CPUs ÷ threads, instead of giving `--steps-per-node` or `--nodes`; see below | | |
 | `--sync-waves` | start each wave of steps only once the wave before it has finished; see below | | |
-| `--nthreads`, `--threads-per-step N` | OpenMP threads per step | 1 | 1 |
-| `--mem`, `--memory SIZE` | memory per node | `235G` | `10G` |
+| `--nthreads`, `--threads-per-step N` | OpenMP threads per step | 1; with `--ngpus`, CPUs ÷ GPUs | 1 |
+| `--ngpus N` | run on GPU nodes, N GPUs (1 to 4) per node and one step per GPU; see below | | not supported |
+| `--gpu TYPE` | GPU type (`gpu_type`), with `--ngpus` | `a100` | |
+| `--mem`, `--memory SIZE` | memory per node | `235G`; with `--ngpus`, a quarter of a GPU node's 487G per GPU | `10G` |
 | `--cpu_type TYPE` | CPU type | | |
 | `--random_start_delay SECONDS` | wait up to this long, at random, before starting each step | 0 | 0 |
 | `--script FILE` | name of the generated job script | `./launch_cf.<command file>.<timestamp>.pbs` | |
@@ -152,6 +155,15 @@ Each node runs up to CPUs ÷ threads steps at once. A node can be given more ste
 * **Unless you give `--ppn`, each node gets enough CPUs to run all of its steps at once**, up to a full node. This matters on Casper, where the default is one CPU. With `--ppn`, each node runs only as many steps at once as fit in those CPUs, and the rest in waves. This is a change: before `launch_cf` ran steps in waves, a `--steps-per-node` larger than `--ppn` allowed raised `--ppn` to fit them all at once, so `--ppn 32 --steps-per-node 64` ran 64 steps at once on 64 CPUs. It now runs them 32 at once, in 2 waves. To run them all at once, leave out `--ppn` or give a larger one, and check the walltime of scripts written for the old behaviour.
 * **Each step's exit status** is reported in the array element's output file when the step finishes.
 * **`--sync-waves` keeps the waves apart.** By default a step starts as soon as any slot is free, so the waves overlap. With `--sync-waves`, a node starts its next wave only once every step of the wave before it has finished, so the steps of a wave always occupy the node's slots together. This is useful when steps bind their threads to particular cores, since a step of one wave can never land on cores still used by a step of another. The cost is that each wave takes as long as its longest step. The steps of a wave are consecutive steps of the command file, and each array element reports `starting wave N of M` in its output.
+
+**GPU steps**
+
+`--ngpus N` runs the steps on Derecho's GPU nodes, which have 4 A100 GPUs and 64 CPUs each. Each node gets N GPUs and runs N steps at once, one per GPU, so `--ngpus 4` packs four single-GPU steps onto a node.
+
+* **Each step sees only its own GPU.** The job sets `CUDA_VISIBLE_DEVICES` for each step to one GPU, so a program that uses "the first GPU" uses that one. A step started when another finishes gets the GPU it freed. Each array element's output reports `step N runs on GPU ID` as it launches each step. The GPU ids are those PBS gives the job in `CUDA_VISIBLE_DEVICES`, or if it gives none, those `nvidia-smi` lists.
+* **Waves work as for CPU steps**, with N steps at once: `--ngpus 4 --waves 3` gives each node 3 × 4 = 12 steps, `--nodes` spreads the steps over that many nodes, and `--sync-waves` starts each wave of N only once the one before has finished.
+* **CPUs, memory and threads scale with the GPUs.** Unless given, each node gets 16 CPUs and 121G per GPU (64 CPUs and 487G for 4), and each step the node's CPUs ÷ N threads, e.g. 16. `--ppn`, `--mem` and `--nthreads` override them; the N steps' threads must fit in the CPUs.
+* **On Casper**, `--ngpus` isn't supported yet.
 
 **Rerunning the steps that didn't succeed**
 

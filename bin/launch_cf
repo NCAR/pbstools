@@ -41,6 +41,8 @@ ${0} <-h|--help>
      <--ppn|--processors-per-node #CPUS>
      <--steps-per-node #Steps/node | --nodes #Nodes | --waves #Waves>
      <--nthreads|--threads-per-step #Threads/step>
+     <--ngpus #GPUs/node>
+     <--gpu GPU_TYPE>
      <--sync-waves>
      <--mem|--memory RAM/node>
      <--cpu_type TYPE>
@@ -79,6 +81,14 @@ get that now, leave out --ppn or give a larger one.)
 waves of steps: N times as many steps as it runs at once, i.e.
 --steps-per-node N x (#CPUS / #Threads/step), with #CPUS from --ppn or the
 system default.  The command file must have enough steps to fill N waves.
+
+--ngpus N (Derecho only) runs the steps on GPU nodes, one GPU per step:
+each node gets N GPUs (1 to 4) and runs N steps at once, each step seeing
+only its own GPU through CUDA_VISIBLE_DEVICES.  Unless given, each node gets
+16 CPUs and a quarter of a GPU node's memory per GPU, and each step the
+node's CPUs / N threads.  --gpu chooses the GPU type (default: a100).
+--steps-per-node, --nodes and --waves work as for CPU steps, with N steps at
+once per node: --ngpus 4 --waves 3 gives each node 3 x 4 = 12 steps.
 
 --sync-waves runs each node's waves one after the other instead: a wave
 starts only once every step of the wave before it has finished.  Each wave
@@ -133,6 +143,10 @@ Examples:
   # gives each node 3 waves of 32 steps at once (128 CPUs / 4 threads),
   # so 96 steps per node:
   ${0} -A PBS_ACCOUNT -l walltime=3:00:00 --nthreads 4 --waves 3 ./omp_cmdfile
+
+  # runs the single-GPU commands in ./gpu_cmdfile four at a time on each
+  # Derecho GPU node, one per GPU, in 3 waves: 12 steps per node:
+  ${0} -A PBS_ACCOUNT -l walltime=3:00:00 --ngpus 4 --waves 3 ./gpu_cmdfile
 
   # resubmit the steps of job 1234567 that did not succeed:
   ${0} -A PBS_ACCOUNT -l walltime=1:00:00 --rerun 1234567
@@ -219,6 +233,10 @@ parse_args ()
     unset nodes
     unset waves
     unset ppn_given
+    unset mem_given
+    unset threads_given
+    unset ngpus
+    unset gpu_type
     sync_waves="no"
     unset cpu_type
     unset mem_limit
@@ -286,15 +304,29 @@ parse_args ()
                 shift
                 ;;
 
+            "--ngpus")
+                shift
+                ngpus=${1}
+                shift
+                ;;
+
+            "--gpu"|"--gpu_type")
+                shift
+                gpu_type=${1}
+                shift
+                ;;
+
             "--nthreads"|"--threads-per-step")
                 shift
                 threads_per_step=${1}
+                threads_given="yes"
                 shift
                 ;;
 
             "--mem"|"--memory")
                 shift
                 mem_limit=${1}
+                mem_given="yes"
                 shift
                 ;;
 
@@ -379,12 +411,37 @@ parse_args ()
 
     # Consistency
     local opt val
-    for opt in "--ppn:${ppn}" "--steps-per-node:${steps_per_node-1}" "--nodes:${nodes-1}" "--waves:${waves-1}" "--nthreads:${threads_per_step}"; do
+    for opt in "--ppn:${ppn}" "--steps-per-node:${steps_per_node-1}" "--nodes:${nodes-1}" "--waves:${waves-1}" "--nthreads:${threads_per_step}" "--ngpus:${ngpus-1}"; do
         val="${opt#*:}"
         [[ "${val}" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: ${opt%%:*} must be a positive whole number, not \"${val}\""; exit 1; }
     done
     [ $(( ${steps_per_node:+1}+0 + ${nodes:+1}+0 + ${waves:+1}+0 )) -gt 1 ] && \
         { echo "ERROR: give only one of --steps-per-node, --nodes and --waves"; exit 1; }
+    [ -n "${gpu_type}" -a -z "${ngpus}" ] && { echo "ERROR: --gpu ${gpu_type} needs --ngpus, the number of GPUs per node"; exit 1; }
+
+    # GPU steps, one per GPU: a Derecho GPU node has 4 GPUs and 64 CPUs.
+    # Unless given, each node gets 16 CPUs and a quarter of the node's memory
+    # per GPU, and each step an equal share of the node's CPUs.
+    if [ -n "${ngpus}" ]; then
+        [ "${execution_host}" = "derecho" ] || \
+            { echo "ERROR: --ngpus is supported only for Derecho's GPU nodes, not on ${execution_host}"; exit 1; }
+        max_gpus=4
+        [ ${ngpus} -gt ${max_gpus} ] && \
+            { echo "ERROR: --ngpus ${ngpus}: a Derecho GPU node has ${max_gpus} GPUs; to use more, spread the steps over more nodes"; exit 1; }
+        max_ppn=64
+        [ -z "${ppn_given}" ]     && ppn=$(( 16 * ${ngpus} ))
+        [ -z "${mem_given}" ]     && mem_limit="$(( 487 * ${ngpus} / ${max_gpus} ))G"
+        [ -z "${gpu_type}" ]      && gpu_type="a100"
+        [ ${ppn} -gt ${max_ppn} ] && { echo "ERROR: --ppn ${ppn}: a Derecho GPU node has ${max_ppn} CPUs"; exit 1; }
+        [ -z "${threads_given}" ] && threads_per_step=$(( ${ppn} / ${ngpus} ))
+        [ ${threads_per_step} -lt 1 ] && threads_per_step=1
+        if [ $(( ${ngpus} * ${threads_per_step} )) -gt ${ppn} ]; then
+            echo "ERROR: --ngpus ${ngpus} runs ${ngpus} steps at once, one per GPU, which at ${threads_per_step} threads each need"
+            echo "       $(( ${ngpus} * ${threads_per_step} )) CPUs, more than the ${ppn} requested.  Give fewer --nthreads, or a larger --ppn (at most ${max_ppn})."
+            exit 1
+        fi
+    fi
+
     [ ${threads_per_step} -gt ${max_ppn} ] && { echo "ERROR: threads_per_step>${max_ppn}, inconsistent inputs?!"; usage; exit 1; }
     [ ${threads_per_step} -gt ${ppn} ] && ppn=${threads_per_step}
 
@@ -613,6 +670,7 @@ write_pbs_script ()
 #   steps at once   : ${steps_at_once} per node, in ${waves_per_node} wave(s)${waves_desc}
 #   threads / step  : ${threads_per_step}
 #   cpus / node     : ${ppn}
+#   gpus / node     : ${gpus_desc}
 #   array indices   : ${array_desc}
 #
 # This script is self-contained.  It can be inspected, edited, and resubmitted
@@ -633,9 +691,11 @@ max_start_delay="\${max_start_delay:-${max_start_delay}}"
 # it has finished (--sync-waves); "no" to start each step as soon as a slot
 # is free.
 sync_waves="\${sync_waves:-${sync_waves}}"
-# the steps each array element runs.  The job array was sized for it, so it
+# the steps each array element runs, and the GPUs each node has, one for each
+# step it runs at once (0 for none).  The job array was sized for them, so they
 # cannot be overridden.
 steps_per_node=${steps_per_node}
+gpus_per_node=${ngpus:-0}
 #----------------------------------------------------------------------------
 EOF
     } > "${script_out}" || { echo "ERROR: cannot write ${script_out}"; exit 1; }
@@ -674,39 +734,49 @@ n_total_steps=$(count_non_comment_non_empty_lines ${command_file})
 echo "Found n_total_steps=${n_total_steps} in ${command_file}"
 [ ${n_total_steps} -gt 0 ] || { echo "ERROR: no steps to run in ${command_file}"; exit 1; }
 
+# how many steps a node runs at once: as many as fit in its CPUs, or, with
+# --ngpus, one per GPU.
+node_at_once=$(( ${ppn} / ${threads_per_step} ))
+[ -n "${ngpus}" ] && node_at_once=${ngpus}
+
 # steps per node: given, spread over the requested number of nodes, the
 # requested number of waves of as many as run at once on a node, or as many
 # as run at once on a node.
 if [ -n "${nodes}" ]; then
     steps_per_node=$(( (${n_total_steps} + ${nodes} - 1) / ${nodes} ))
 elif [ -n "${waves}" ]; then
-    steps_per_node=$(( ${waves} * (${ppn} / ${threads_per_step}) ))
+    steps_per_node=$(( ${waves} * ${node_at_once} ))
 elif [ -z "${steps_per_node}" ]; then
-    steps_per_node=$(( ${ppn} / ${threads_per_step} ))
+    steps_per_node=${node_at_once}
 fi
 
 # unless --ppn was given, request enough CPUs to run every step of a node at
 # once, up to a full node.  Steps beyond that run as earlier ones finish.
-# --waves sized the steps per node from the CPUs, so they stay as they are.
-if [ -z "${ppn_given}" -a -z "${waves}" -a $(( ${steps_per_node}*${threads_per_step} )) -gt ${ppn} ]; then
+# --waves sized the steps per node from the CPUs, so they stay as they are,
+# and GPU steps run one per GPU, however many CPUs there are.
+if [ -z "${ppn_given}" -a -z "${waves}" -a -z "${ngpus}" -a $(( ${steps_per_node}*${threads_per_step} )) -gt ${ppn} ]; then
     ppn=$(( ${steps_per_node}*${threads_per_step} ))
     [ ${ppn} -gt ${max_ppn} ] && ppn=${max_ppn}
+    node_at_once=$(( ${ppn} / ${threads_per_step} ))
 fi
 
 # when the command file has fewer steps than our ${steps_per_node}, adjust.
 [ ${n_total_steps} -lt ${steps_per_node} ] && steps_per_node=${n_total_steps}
 
 # how many steps each node runs at once, and so in how many waves it runs them.
-steps_at_once=$(( ${ppn} / ${threads_per_step} ))
+steps_at_once=${node_at_once}
 [ ${steps_at_once} -gt ${steps_per_node} ] && steps_at_once=${steps_per_node}
 waves_per_node=$(( (${steps_per_node} + ${steps_at_once} - 1) / ${steps_at_once} ))
 
 # --waves: are there enough steps to fill that many waves?  A rerun of the
 # steps of an earlier job that did not succeed, with that job's options,
 # may well have fewer, so it runs them in as many waves as they need.
-if [ -n "${waves}" ]; then
-    node_at_once=$(( ${ppn} / ${threads_per_step} ))
+if [ -n "${ngpus}" ]; then
+    at_once_desc="$(plural ${node_at_once} step) at once (one per GPU)"
+else
     at_once_desc="$(plural ${node_at_once} step) at once ($(plural ${ppn} CPU) / $(plural ${threads_per_step} thread) per step)"
+fi
+if [ -n "${waves}" ]; then
     if [ ${waves_per_node} -lt ${waves} ]; then
         if [ -n "${rerun_job}" ]; then
             echo "NOTE: --waves ${waves}: the ${n_total_steps} steps to rerun, at ${at_once_desc},"
@@ -714,7 +784,11 @@ if [ -n "${waves}" ]; then
         else
             echo "ERROR: --waves ${waves}: the $(plural ${n_total_steps} step) of ${command_file}, at ${at_once_desc},"
             echo "       fill only $(plural ${waves_per_node} wave).  ${waves} waves need more than $(( (${waves} - 1) * ${node_at_once} )) steps."
-            echo "       Give --waves ${waves_per_node}, or run fewer steps at once with --ppn or --nthreads."
+            if [ -n "${ngpus}" ]; then
+                echo "       Give --waves ${waves_per_node}, or run fewer steps at once with --ngpus."
+            else
+                echo "       Give --waves ${waves_per_node}, or run fewer steps at once with --ppn or --nthreads."
+            fi
             exit 1
         fi
     fi
@@ -746,11 +820,11 @@ if [ -n "${waves}" ]; then
     else
         echo "      so it could take ${waves} x ${node_at_once} = $(( ${waves} * ${node_at_once} )) steps; one node runs all ${steps_per_node}, in $(plural ${waves_per_node} wave)."
     fi
-    [ -z "${ppn_given}" -a ${node_at_once} -eq 1 ] && \
+    [ -z "${ppn_given}" -a -z "${ngpus}" -a ${node_at_once} -eq 1 ] && \
         echo "      That is one step at a time, on ${execution_host}'s default of $(plural ${ppn} CPU) per node: give --ppn to run more at once."
 elif [ ${waves_per_node} -gt 1 ]; then
-    echo "NOTE: each node runs $(plural ${steps_at_once} step) at once, so its ${steps_per_node} steps run in ${waves_per_node} waves."
-    [ -n "${ppn_given}" -a $(( ${steps_per_node} * ${threads_per_step} )) -le ${max_ppn} ] && \
+    echo "NOTE: each node runs $(plural ${steps_at_once} step) at once${ngpus:+, one per GPU}, so its ${steps_per_node} steps run in ${waves_per_node} waves."
+    [ -n "${ppn_given}" -a -z "${ngpus}" -a $(( ${steps_per_node} * ${threads_per_step} )) -le ${max_ppn} ] && \
         echo "      --ppn ${ppn} sets that; give --ppn $(( ${steps_per_node} * ${threads_per_step} )), or leave it out, to run all ${steps_per_node} at once."
 fi
 if [ ${waves_per_node} -gt 1 ]; then
@@ -767,8 +841,20 @@ fi
 waves_desc=""
 [ "${sync_waves}" = "yes" ] && waves_desc=", each starting once the one before it has finished"
 
+# GPU steps: say how they share the node's GPUs.
+if [ -n "${ngpus}" ]; then
+    echo "NOTE: --ngpus ${ngpus}: each step runs on a GPU of its own (CUDA_VISIBLE_DEVICES), with"
+    echo "      $(plural ${threads_per_step} thread) of the node's $(plural ${ppn} CPU); each node runs up to $(plural ${steps_at_once} step) at once."
+    [ ${steps_at_once} -lt ${ngpus} ] && \
+        echo "      Only ${steps_at_once} of the ${ngpus} GPUs per node have a step to run: give --ngpus ${steps_at_once} to request no more."
+    gpus_desc="${ngpus} (${gpu_type}), one per step"
+else
+    gpus_desc="none"
+fi
+
 # mpiprocs is the number of steps each node runs at once.
 ss="1:ncpus=${ppn}:mpiprocs=${steps_at_once}:ompthreads=${threads_per_step}:mem=${mem_limit}"
+[ -n "${ngpus}" ] && ss+=":ngpus=${ngpus}:gpu_type=${gpu_type}"
 
 #------------------------------------------------------------------
 # assemble the complete, ordered list of #PBS directives for the generated

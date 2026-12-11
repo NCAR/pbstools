@@ -12,3 +12,5 @@ launch_cf.*.pbs
 dryrun/
 rerun/
 waves/
+gpu_cmdfile
+gpus/
