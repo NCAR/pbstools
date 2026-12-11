@@ -28,6 +28,15 @@ waves_cmdfile: Makefile
 	done
 	mv $@.tmp $@
 
+# GPU steps, one per GPU: each reports the GPU it was given and checks that
+# nvidia-smi knows it, then sleeps 5 to 14 seconds, so that they finish out of order.
+gpu_cmdfile: Makefile
+	echo "# sample cmdfile of single-GPU steps" > $@.tmp
+	for i in $$(seq 1 24); do \
+	  echo "echo CUDA_VISIBLE_DEVICES=\$${CUDA_VISIBLE_DEVICES} && nvidia-smi -i \$${CUDA_VISIBLE_DEVICES} --query-gpu=index,uuid --format=csv,noheader && sleep $$(( (i*7) % 10 + 5 )) # step $${i}" >> $@.tmp ; \
+	done
+	mv $@.tmp $@
+
 hello_world_openmp: hello_world_openmp.C
 	g++ -O2 -o $@ $< -fopenmp
 
@@ -40,10 +49,10 @@ hw_cmdfile: hello_world_openmp Makefile
 
 # each suite runs from its own subdirectory, which collects the output of its
 # jobs.  The command files and executables they run are shared, linked in from here.
-suite_files := cmdfile smalltest omp_cmdfile hw_cmdfile waves_cmdfile gs_openmp hello_world_openmp
+suite_files := cmdfile smalltest omp_cmdfile hw_cmdfile waves_cmdfile gpu_cmdfile gs_openmp hello_world_openmp
 setup_suite_dir = mkdir -p $(1) && for f in $(suite_files); do ln -sf ../$$f $(1)/$$f; done
 
-check_derecho: gs_openmp omp_cmdfile hw_cmdfile waves_cmdfile
+check_derecho: gs_openmp omp_cmdfile hw_cmdfile waves_cmdfile gpu_cmdfile
 	$(call setup_suite_dir,derecho)
 	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 # check defaults
 	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 ./smalltest # njobs < ppn
@@ -55,6 +64,7 @@ check_derecho: gs_openmp omp_cmdfile hw_cmdfile waves_cmdfile
 	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --nodes 2 --nthreads 4 ./waves_cmdfile # 150 steps/node, 32 at once
 	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --nodes 2 --nthreads 4 --sync-waves -N sync_waves_test ./waves_cmdfile # as above, each wave after the one before
 	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --waves 3 --nthreads 4 -N waves_option_test ./waves_cmdfile # 3 waves of 32 at once: 96 steps/node
+	cd derecho && echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --ngpus 4 --waves 3 -N gpus_test ./gpu_cmdfile # GPU nodes, one step per GPU: 3 waves of 4, on 2 nodes
 
 check_casper: gs_openmp omp_cmdfile hw_cmdfile waves_cmdfile
 	$(call setup_suite_dir,casper)
@@ -90,6 +100,7 @@ check_dryrun:
 	echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --nodes 5 --nthreads 4 --dryrun --script ./dryrun/nodes.pbs ./cmdfile # spread over 5 nodes, in 8 waves
 	echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --nodes 5 --nthreads 4 --sync-waves --dryrun --script ./dryrun/sync_waves.pbs ./cmdfile # as above, each wave after the one before
 	echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --waves 3 --nthreads 4 --dryrun --script ./dryrun/waves_option.pbs ./cmdfile # 3 waves of 32 at once: 96 steps/node
+	echo && echo && $(launch_cf) -A $(account) -l walltime=0:10:00 --ngpus 4 --waves 3 --dryrun --script ./dryrun/gpus.pbs ./cmdfile # GPU nodes, one step per GPU: 3 waves of 4
 	@echo && echo "generated scripts:" && ls -1 ./dryrun/
 
 # scheduler-free check of "launch_cf --rerun": runs launch_cf job scripts
@@ -102,6 +113,12 @@ check_rerun:
 # as PBS would.
 check_waves:
 	./check_waves.sh
+
+# scheduler-free check of "launch_cf --ngpus": runs launch_cf job scripts
+# here, as PBS would, with fake GPUs, and checks that each step runs on a GPU
+# of its own.
+check_gpus:
+	./check_gpus.sh
 
 # after an intended change to the generated scripts: review the differences
 # reported by "./check_results.sh dryrun", then replace the saved copies.
